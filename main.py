@@ -17,13 +17,13 @@ SLOW_SPAN = 180
 SLOPE_LOOKBACK = 60
 BREAKOUT_LOOKBACK = 120
 BREAKOUT_RETURN_BARS = 60
-BREAKOUT_RETURN = 0.0060
+BREAKOUT_RETURN = 0.0080
 PULLBACK_BAND = 0.0015
-TRAIL_DISTANCE = 0.0045
-TARGET_RETURN = 0.020
+TRAIL_DISTANCE = 0.0060
+TARGET_RETURN = 0.025
 TIME_STOP = 360
-MAX_POSITIONS = 3
-ENTRY_FRACTION = 0.24
+MAX_POSITIONS = 2
+ENTRY_FRACTION = 0.25
 RESERVE_FRACTION = 0.10
 DRAWDOWN_LIMIT = 0.025
 PAUSE_BARS = 120
@@ -105,6 +105,10 @@ def on_batch(state, batch):
     if equity_peak and state.equity < equity_peak * (1.0 - DRAWDOWN_LIMIT):
         pause_until = max(pause_until, seq + PAUSE_BARS)
 
+    for info in state.hello["symbols"]:
+        if info["symbol"] not in state.positions:
+            meta.pop(info["symbol"], None)
+
     held_symbols = []
     for symbol_info in state.hello["symbols"]:
         symbol = symbol_info["symbol"]
@@ -141,16 +145,20 @@ def on_batch(state, batch):
     # from this reply are deliberately excluded from the buy cash budget.
     orders = sells[:16]
     if not flatten and seq >= pause_until and len(held_symbols) < MAX_POSITIONS and len(orders) < 16:
-        cash_budget = min(state.cash, max(0, state.equity - int(state.equity * RESERVE_FRACTION)))
-        per_entry = min(int(state.equity * ENTRY_FRACTION), int(state.equity * state.hello["caps"]["max_weight_bps"] / 10000))
+        cash_budget = max(0, state.cash - int(state.equity * RESERVE_FRACTION))
         for symbol_info in state.hello["symbols"]:
             if len(held_symbols) >= MAX_POSITIONS or len(orders) >= 16:
                 break
             symbol = symbol_info["symbol"]
+            entry_fraction = 0.40 if symbol == "NVDAX" else (0.10 if symbol == "TSLAX" else ENTRY_FRACTION)
+            per_entry = min(int(state.equity * entry_fraction), (state.equity * state.hello["caps"]["max_weight_bps"]) // 10000)
             if symbol in held_symbols or symbol not in states:
                 continue
             st = states[symbol]
-            if not (st.pullback() or st.breakout()):
+            momentum = st.closes[-1] / st.closes[-61] - 1.0 if len(st.closes) >= 61 else 0.0
+            pullback = symbol in ("NVDAX", "TSLAX") and momentum >= 0.0048 and st.pullback()
+            breakout = st.breakout()
+            if not (pullback or breakout):
                 continue
             room = state.weight_room(symbol)
             amount = min(per_entry, room, cash_budget)
@@ -159,7 +167,47 @@ def on_batch(state, batch):
             orders.append({"side": "buy", "symbol": symbol, "notional_quote_units": amount, "max_slippage_bps": MAX_SLIPPAGE_BPS})
             cash_budget -= amount
             held_symbols.append(symbol)
-    return orders
+    return validate(state, orders)
+
+
+def validate(state, orders):
+    """Drop invalid orders without borrowing cash from same-reply sales."""
+    checked = []
+    cash = state.cash
+    sold = {}
+    minimum = int(state.hello["fees"]["min_notional_quote_units"])
+    for order in orders:
+        reason = None
+        symbol = order.get("symbol")
+        side = order.get("side")
+        bps = order.get("max_slippage_bps")
+        if len(checked) >= state.hello["caps"]["max_orders_per_bar"]:
+            reason = "order cap"
+        elif symbol not in state.symbols or side not in ("buy", "sell"):
+            reason = "unknown side or symbol"
+        elif type(bps) is not int or not 0 <= bps <= 10000:
+            reason = "invalid slippage"
+        elif side == "buy":
+            amount = order.get("notional_quote_units")
+            if type(amount) is not int or amount < minimum or amount > cash:
+                reason = "buy amount outside cash/minimum"
+            else:
+                cash -= amount
+        else:
+            qty = order.get("qty")
+            held = state.positions.get(symbol)
+            available = held.qty - sold.get(symbol, 0) if held else 0
+            if type(qty) is not int or qty <= 0 or qty > available:
+                reason = "sell quantity outside position"
+            elif qty != available and state.value(symbol, qty) < minimum:
+                reason = "partial sell below minimum"
+            else:
+                sold[symbol] = sold.get(symbol, 0) + qty
+        if reason is None:
+            checked.append(order)
+        else:
+            print(f"batch {state.seq}: dropped {symbol} order: {reason}", file=sys.stderr)
+    return checked
 
 
 def on_done(state, done):
